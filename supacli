@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""
+supacli - Manage multiple local Supabase instances with unique port assignments.
+
+Usage:
+    supacli init <name> [path]   - Register a project and assign ports
+    supacli list                 - List all registered projects
+    supacli env <name>           - Output .env snippet for a project
+    supacli remove <name>        - Remove a project from registry
+"""
+
+import json
+import os
+import sys
+import re
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".supacli"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+
+# Port offsets from base port (default base: 54321)
+PORT_OFFSETS = {
+    "api.port": 0,
+    "db.port": 1,
+    "db.shadow_port": -1,
+    "db.pooler.port": 8,
+    "studio.port": 2,
+    "inbucket.port": 3,
+    "analytics.port": 6,
+}
+
+# Inspector port starts at 8083 and increments per project
+INSPECTOR_BASE = 8083
+
+# Base port for first project, increment by 1000 for each new project
+DEFAULT_BASE_PORT = 54321
+PORT_INCREMENT = 1000
+
+
+def load_config():
+    """Load configuration from file."""
+    if not CONFIG_FILE.exists():
+        return {"projects": {}, "next_slot": 0}
+    with open(CONFIG_FILE) as f:
+        return json.load(f)
+
+
+def save_config(config):
+    """Save configuration to file."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(config, f, indent=2)
+
+
+def find_config_toml(project_path):
+    """Find config.toml in the project directory."""
+    path = Path(project_path).expanduser().resolve()
+    config_toml = path / "supabase" / "config.toml"
+    if config_toml.exists():
+        return config_toml
+    # Maybe they pointed directly to supabase folder
+    config_toml = path / "config.toml"
+    if config_toml.exists():
+        return config_toml
+    return None
+
+
+def update_config_toml(config_toml_path, base_port, inspector_port):
+    """Update the config.toml with assigned ports."""
+    with open(config_toml_path) as f:
+        content = f.read()
+
+    # Update each port
+    replacements = [
+        (r'(\[api\][\s\S]*?port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["api.port"]}'),
+        (r'(\[db\][\s\S]*?(?<!\.)port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["db.port"]}'),
+        (r'(shadow_port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["db.shadow_port"]}'),
+        (r'(\[db\.pooler\][\s\S]*?port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["db.pooler.port"]}'),
+        (r'(\[studio\][\s\S]*?port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["studio.port"]}'),
+        (r'(\[inbucket\][\s\S]*?port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["inbucket.port"]}'),
+        (r'(\[analytics\][\s\S]*?port\s*=\s*)\d+', rf'\g<1>{base_port + PORT_OFFSETS["analytics.port"]}'),
+        (r'(inspector_port\s*=\s*)\d+', rf'\g<1>{inspector_port}'),
+    ]
+
+    for pattern, replacement in replacements:
+        content = re.sub(pattern, replacement, content)
+
+    with open(config_toml_path, "w") as f:
+        f.write(content)
+
+
+def cmd_init(args):
+    """Register a new project."""
+    if len(args) < 1:
+        print("Usage: supacli init <name> [path]")
+        print("  path defaults to current directory")
+        sys.exit(1)
+
+    name = args[0]
+    path = args[1] if len(args) > 1 else os.getcwd()
+    path = Path(path).expanduser().resolve()
+
+    config = load_config()
+
+    if name in config["projects"]:
+        print(f"Error: Project '{name}' already registered.")
+        print(f"  Path: {config['projects'][name]['path']}")
+        print(f"  Base port: {config['projects'][name]['base_port']}")
+        sys.exit(1)
+
+    # Find config.toml
+    config_toml = find_config_toml(path)
+    if not config_toml:
+        print(f"Error: No supabase/config.toml found in {path}")
+        sys.exit(1)
+
+    # Assign ports
+    slot = config["next_slot"]
+    base_port = DEFAULT_BASE_PORT + (slot * PORT_INCREMENT)
+    inspector_port = INSPECTOR_BASE + slot
+
+    # Update config.toml
+    update_config_toml(config_toml, base_port, inspector_port)
+
+    # Save to registry
+    config["projects"][name] = {
+        "path": str(path),
+        "config_toml": str(config_toml),
+        "base_port": base_port,
+        "inspector_port": inspector_port,
+        "slot": slot,
+    }
+    config["next_slot"] = slot + 1
+    save_config(config)
+
+    print(f"Registered '{name}'")
+    print(f"  Path: {path}")
+    print(f"  Base port: {base_port}")
+    print(f"  API: http://127.0.0.1:{base_port}")
+    print(f"  Studio: http://127.0.0.1:{base_port + 2}")
+    print(f"  DB: postgresql://postgres:postgres@127.0.0.1:{base_port + 1}/postgres")
+
+
+def cmd_list(args):
+    """List all registered projects."""
+    config = load_config()
+
+    if not config["projects"]:
+        print("No projects registered. Use 'supacli init <name> [path]' to register one.")
+        return
+
+    print(f"{'Name':<20} {'Base Port':<12} {'API':<25} {'Studio':<25}")
+    print("-" * 85)
+
+    for name, proj in sorted(config["projects"].items(), key=lambda x: x[1]["slot"]):
+        base = proj["base_port"]
+        print(f"{name:<20} {base:<12} http://127.0.0.1:{base:<8} http://127.0.0.1:{base + 2}")
+
+
+def cmd_env(args):
+    """Output .env snippet for a project."""
+    if len(args) < 1:
+        print("Usage: supacli env <name>")
+        sys.exit(1)
+
+    name = args[0]
+    config = load_config()
+
+    if name not in config["projects"]:
+        print(f"Error: Project '{name}' not found. Use 'supacli list' to see registered projects.")
+        sys.exit(1)
+
+    proj = config["projects"][name]
+    base = proj["base_port"]
+
+    print(f"# Supabase local config for: {name}")
+    print(f"SUPABASE_URL=http://127.0.0.1:{base}")
+    print(f"SUPABASE_DB_URL=postgresql://postgres:postgres@127.0.0.1:{base + 1}/postgres")
+    print(f"SUPABASE_STUDIO_URL=http://127.0.0.1:{base + 2}")
+    print(f"SUPABASE_INBUCKET_URL=http://127.0.0.1:{base + 3}")
+    print("# Get these from 'supabase status' after starting:")
+    print("# SUPABASE_ANON_KEY=<from supabase status>")
+    print("# SUPABASE_SERVICE_ROLE_KEY=<from supabase status>")
+
+
+def cmd_remove(args):
+    """Remove a project from registry."""
+    if len(args) < 1:
+        print("Usage: supacli remove <name>")
+        sys.exit(1)
+
+    name = args[0]
+    config = load_config()
+
+    if name not in config["projects"]:
+        print(f"Error: Project '{name}' not found.")
+        sys.exit(1)
+
+    del config["projects"][name]
+    save_config(config)
+    print(f"Removed '{name}' from registry.")
+    print("Note: config.toml was not modified. Ports remain as configured.")
+
+
+def cmd_help(args):
+    """Show help."""
+    print(__doc__)
+
+
+def main():
+    commands = {
+        "init": cmd_init,
+        "list": cmd_list,
+        "ls": cmd_list,
+        "env": cmd_env,
+        "remove": cmd_remove,
+        "rm": cmd_remove,
+        "help": cmd_help,
+        "-h": cmd_help,
+        "--help": cmd_help,
+    }
+
+    if len(sys.argv) < 2:
+        cmd_help([])
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+    if cmd not in commands:
+        print(f"Unknown command: {cmd}")
+        cmd_help([])
+        sys.exit(1)
+
+    commands[cmd](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()
